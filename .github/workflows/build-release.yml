@@ -1,0 +1,161 @@
+name: Build and Release whisper-cli (macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      whisper_version:
+        description: 'whisper.cpp version tag (e.g. v1.8.2)'
+        required: true
+        type: string
+      release_tag:
+        description: 'Release tag (e.g. v1.8.2 or v1.8.2-2 for rebuild)'
+        required: true
+        type: string
+
+jobs:
+  build-arm64:
+    name: Build arm64 (Apple Silicon)
+    runs-on: macos-14
+    steps:
+      - name: Checkout whisper.cpp source
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/whisper.cpp
+          ref: ${{ inputs.whisper_version }}
+
+      - name: Build whisper-cli (arm64)
+        run: |
+          cmake -B build \
+            -DGGML_METAL=ON \
+            -DGGML_ACCELERATE=ON \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF
+          cmake --build build --config Release --target whisper-cli -j$(sysctl -n hw.logicalcpu)
+
+      - name: Verify binary architecture
+        run: |
+          file build/bin/whisper-cli
+          lipo -info build/bin/whisper-cli
+
+      - name: Package zip
+        run: |
+          VERSION=${{ inputs.whisper_version }}
+          # Strip leading 'v' for zip filename
+          VER=${VERSION#v}
+          ZIP_NAME="whisper-cpp-v${VER}-macos-arm64-metal.zip"
+          mkdir -p dist
+          cp build/bin/whisper-cli dist/whisper-cli
+          cd dist
+          zip "../${ZIP_NAME}" whisper-cli
+          cd ..
+          shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256"
+          echo "ZIP_NAME=${ZIP_NAME}" >> $GITHUB_ENV
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm64-metal
+          path: |
+            ${{ env.ZIP_NAME }}
+            ${{ env.ZIP_NAME }}.sha256
+
+  build-x86_64:
+    name: Build x86_64 (Intel, cross-compile)
+    runs-on: macos-14
+    steps:
+      - name: Checkout whisper.cpp source
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/whisper.cpp
+          ref: ${{ inputs.whisper_version }}
+
+      - name: Build whisper-cli (x86_64 cross-compile)
+        run: |
+          export CFLAGS="-target x86_64-apple-macos13.3"
+          export CXXFLAGS="-target x86_64-apple-macos13.3"
+          cmake -B build \
+            -DGGML_METAL=OFF \
+            -DGGML_ACCELERATE=ON \
+            -DGGML_NATIVE=OFF \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_C_FLAGS="-target x86_64-apple-macos13.3" \
+            -DCMAKE_CXX_FLAGS="-target x86_64-apple-macos13.3"
+          cmake --build build --config Release --target whisper-cli -j$(sysctl -n hw.logicalcpu)
+
+      - name: Verify binary architecture
+        run: |
+          file build/bin/whisper-cli
+          lipo -info build/bin/whisper-cli
+
+      - name: Package zip
+        run: |
+          VERSION=${{ inputs.whisper_version }}
+          VER=${VERSION#v}
+          ZIP_NAME="whisper-cpp-v${VER}-macos-x86_64-accelerate.zip"
+          mkdir -p dist
+          cp build/bin/whisper-cli dist/whisper-cli
+          cd dist
+          zip "../${ZIP_NAME}" whisper-cli
+          cd ..
+          shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256"
+          echo "ZIP_NAME=${ZIP_NAME}" >> $GITHUB_ENV
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: x86_64-accelerate
+          path: |
+            ${{ env.ZIP_NAME }}
+            ${{ env.ZIP_NAME }}.sha256
+
+  create-release:
+    name: Create GitHub Release
+    needs: [build-arm64, build-x86_64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List artifacts
+        run: ls -la artifacts/
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: whisper-cli ${{ inputs.release_tag }}
+          body: |
+            ## whisper-cli macOS binaries
+
+            Built from [ggml-org/whisper.cpp](https://github.com/ggml-org/whisper.cpp) ${{ inputs.whisper_version }}
+
+            ### Downloads
+            | File | Architecture | Notes |
+            |------|--------------|-------|
+            | `*-arm64-metal.zip` | Apple Silicon (M1/M2/M3) | Metal GPU acceleration |
+            | `*-x86_64-accelerate.zip` | Intel Mac | Accelerate framework |
+
+            ### Usage
+            ```bash
+            unzip whisper-cpp-v*-macos-arm64-metal.zip
+            chmod +x whisper-cli
+            ./whisper-cli --help
+            ```
+
+            ### Verification
+            ```bash
+            shasum -a 256 -c whisper-cpp-v*-macos-arm64-metal.zip.sha256
+            ```
+          files: artifacts/*
+          draft: false
+          prerelease: false
